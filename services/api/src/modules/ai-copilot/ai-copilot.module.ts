@@ -46,6 +46,11 @@ import { CopilotTaskStateTracker } from "./application/services/copilot-task-sta
 import type { DomainToolPort } from "./application/ports/domain-tool.port";
 import { PlatformEntitlementsModule } from "../platform-entitlements/platform-entitlements.module";
 import { NoopOutbox } from "../../shared/noop/noop-outbox";
+import {
+  AUDIO_TRANSCRIPTION_PORT,
+} from "./application/ports/audio-transcription.port";
+import { TranscribeAudioUseCase } from "./application/use-cases/transcribe-audio.usecase";
+import { AiSdkAudioTranscriptionAdapter } from "./infrastructure/transcription/ai-sdk-audio-transcription.adapter";
 
 @Module({
   imports: [
@@ -159,6 +164,11 @@ import { NoopOutbox } from "../../shared/noop/noop-outbox";
     },
     CopilotContextBuilder,
     CopilotTaskStateTracker,
+    TranscribeAudioUseCase,
+    {
+      provide: AUDIO_TRANSCRIPTION_PORT,
+      useClass: AiSdkAudioTranscriptionAdapter,
+    },
     {
       provide: "OBSERVABILITY_PORT",
       useFactory: (env: EnvService) =>

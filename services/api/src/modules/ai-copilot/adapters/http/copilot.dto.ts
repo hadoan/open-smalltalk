@@ -1,5 +1,6 @@
 import { IsArray, IsOptional, IsString } from "class-validator";
 import { type CopilotUIMessage } from "../../domain/types/ui-message";
+import { type SpeakingAssistantConfig } from "@corely/contracts";
 
 export class CopilotChatRequestDto {
   @IsOptional()
@@ -30,5 +31,6 @@ export class CopilotChatRequestDto {
     locale?: string;
     activeModule?: string;
     modelHint?: string;
+    speakingAssistant?: SpeakingAssistantConfig;
   };
 }

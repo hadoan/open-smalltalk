@@ -1,5 +1,9 @@
 import React from "react";
-import { type CollectInputsToolInput, type CollectInputsToolOutput } from "@corely/contracts";
+import {
+  SpeakingAssistantAssistResultSchema,
+  type CollectInputsToolInput,
+  type CollectInputsToolOutput,
+} from "@corely/contracts";
 import { Card, CardContent, Button } from "@corely/ui";
 import i18n from "@/shared/i18n";
 import { QuestionForm } from "@/shared/components/QuestionForm";
@@ -50,6 +54,7 @@ export const renderPart = (
     }) => unknown;
     submittingToolIds: Set<string>;
     markSubmitting: (id: string, value: boolean) => void;
+    onSuggestionSelect?: (suggestion: string) => void;
   }
 ) => {
   if (part.type === "text") {
@@ -156,6 +161,72 @@ export const renderPart = (
 
     if (part.state === "output-available") {
       const rawOutput = part.output ?? part.result ?? part.input;
+      if (toolName === "speaking_assist") {
+        const parsed = SpeakingAssistantAssistResultSchema.safeParse(rawOutput);
+        if (parsed.success) {
+          const data = parsed.data;
+          return (
+            <Card className="border-accent/30 bg-background/80 shadow-[0_14px_40px_-30px_rgba(0,0,0,0.5)]">
+              <CardContent className="space-y-4 p-4">
+                {data.translation ? (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                      Translation
+                    </div>
+                    <div className="rounded-xl border border-border/60 bg-muted/40 px-3 py-2 text-sm text-foreground">
+                      {data.translation}
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="space-y-2">
+                  <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                    Suggested Replies
+                  </div>
+                  <div className="grid gap-2">
+                    {data.suggestions.map((suggestion, index) => (
+                      <button
+                        key={`${suggestion.text}-${index}`}
+                        type="button"
+                        className="rounded-xl border border-border/60 bg-background px-3 py-2 text-left text-sm text-foreground hover:border-accent/60"
+                        onClick={() => helpers.onSuggestionSelect?.(suggestion.text)}
+                      >
+                        <div>{suggestion.text}</div>
+                        {suggestion.gloss ? (
+                          <div className="mt-1 text-xs text-muted-foreground">{suggestion.gloss}</div>
+                        ) : null}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {data.summary_update ? (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                      Summary
+                    </div>
+                    <div className="text-xs text-muted-foreground">{data.summary_update}</div>
+                  </div>
+                ) : null}
+
+                {data.key_facts_update?.length ? (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                      Key facts
+                    </div>
+                    <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">
+                      {data.key_facts_update.map((fact, index) => (
+                        <li key={`${fact}-${index}`}>{fact}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+              </CardContent>
+            </Card>
+          );
+        }
+      }
+
       if (typeof rawOutput === "string") {
         return (
           <Card className="border-border/60 bg-background/70 shadow-[0_14px_40px_-30px_rgba(0,0,0,0.5)]">

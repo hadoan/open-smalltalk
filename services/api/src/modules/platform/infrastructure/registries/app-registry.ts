@@ -5,6 +5,7 @@ import { coreAppManifest } from "../../core.manifest";
 import { platformAppManifest } from "../../platform.manifest";
 import { workspacesAppManifest } from "../../../workspaces/workspaces.manifest";
 import { todosAppManifest } from "../../../todos/todos.manifest";
+import { aiCopilotAppManifest } from "../../../ai-copilot/ai-copilot.manifest";
 
 @Injectable()
 export class AppRegistry implements AppRegistryPort {
@@ -37,5 +38,6 @@ export class AppRegistry implements AppRegistryPort {
     this.register(platformAppManifest);
     this.register(workspacesAppManifest);
     this.register(todosAppManifest);
+    this.register(aiCopilotAppManifest);
   }
 }

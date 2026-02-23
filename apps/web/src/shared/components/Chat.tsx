@@ -5,11 +5,16 @@ import { Card, CardContent } from "@corely/ui";
 import { Input } from "@corely/ui";
 import { Button } from "@corely/ui";
 import { fetchCopilotHistory, useCopilotChatOptions } from "@/lib/copilot-api";
+import { transcribePartnerAudio } from "@/lib/speaking-assistant-api";
 import { QuestionForm } from "@/shared/components/QuestionForm";
 import { Markdown } from "@/shared/components/Markdown";
 import { useRotatingStatusText } from "@/shared/components/chat/useRotatingStatusText";
 import { type StatusPhase } from "@/shared/components/chat/statusTexts";
-import { type CollectInputsToolInput, type CollectInputsToolOutput } from "@corely/contracts";
+import {
+  type CollectInputsToolInput,
+  type CollectInputsToolOutput,
+  type SpeakingAssistantConfig,
+} from "@corely/contracts";
 import { cn } from "@/shared/lib/utils";
 import i18n from "@/shared/i18n";
 import { useTranslation } from "react-i18next";
@@ -41,6 +46,8 @@ export interface ChatProps {
   onRunIdResolved?: (runId: string) => void;
   onConversationUpdated?: () => void;
   focusMessageId?: string | null;
+  requestData?: Record<string, unknown>;
+  speakingConfig?: SpeakingAssistantConfig;
 }
 
 export function Chat({
@@ -55,12 +62,21 @@ export function Chat({
   onRunIdResolved,
   onConversationUpdated,
   focusMessageId,
+  requestData,
+  speakingConfig,
 }: ChatProps) {
   const { t } = useTranslation();
   const [streamEventStarted, setStreamEventStarted] = useState(false);
   const [toolRequestPending, setToolRequestPending] = useState(false);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const [isRecordingPartner, setIsRecordingPartner] = useState(false);
+  const [isTranscribingPartner, setIsTranscribingPartner] = useState(false);
+  const [recordingError, setRecordingError] = useState<string | null>(null);
   const previousStatusRef = useRef<string | undefined>(undefined);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const recordedChunksRef = useRef<BlobPart[]>([]);
+  const speakingModeEnabled = Boolean(speakingConfig);
 
   const handleStreamData = useCallback(
     (data: unknown) => {
@@ -91,6 +107,7 @@ export function Chat({
     runId: controlledRunId,
     runIdMode,
     onData: handleStreamData,
+    requestData,
   });
 
   const chat = useChat(chatOptions);
@@ -305,6 +322,109 @@ export function Chat({
     [addToolApprovalResponse, onConversationUpdated]
   );
 
+  const stopPartnerRecorder = useCallback(() => {
+    mediaRecorderRef.current?.stop();
+    mediaRecorderRef.current = null;
+
+    const stream = mediaStreamRef.current;
+    if (stream) {
+      stream.getTracks().forEach((track) => track.stop());
+    }
+    mediaStreamRef.current = null;
+    setIsRecordingPartner(false);
+  }, []);
+
+  const handlePartnerRecordingStop = useCallback(async () => {
+    if (!recordedChunksRef.current.length) {
+      return;
+    }
+    const blob = new Blob(recordedChunksRef.current, { type: "audio/webm" });
+    recordedChunksRef.current = [];
+    setIsTranscribingPartner(true);
+    setRecordingError(null);
+
+    try {
+      const transcript = await transcribePartnerAudio({
+        audio: blob,
+        inputLang: speakingConfig?.inputLang ?? "auto",
+      });
+      const text = transcript.text.trim();
+      if (!text || !sendMessage) {
+        return;
+      }
+
+      setStreamEventStarted(false);
+      setToolRequestPending(false);
+      sendMessage({
+        role: "user",
+        parts: [{ type: "text", text }],
+        metadata: {
+          speaker: "partner",
+          transcriptLang: transcript.language,
+        },
+      });
+      onConversationUpdated?.();
+    } catch (error) {
+      setRecordingError(
+        error instanceof Error ? error.message : "Failed to transcribe partner audio."
+      );
+    } finally {
+      setIsTranscribingPartner(false);
+    }
+  }, [onConversationUpdated, sendMessage, speakingConfig?.inputLang]);
+
+  const togglePartnerRecording = useCallback(async () => {
+    if (!speakingModeEnabled) {
+      return;
+    }
+
+    if (isRecordingPartner) {
+      stopPartnerRecorder();
+      return;
+    }
+
+    try {
+      setRecordingError(null);
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      recordedChunksRef.current = [];
+
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) {
+          recordedChunksRef.current.push(event.data);
+        }
+      };
+      recorder.onstop = () => {
+        void handlePartnerRecordingStop();
+      };
+      recorder.start();
+      setIsRecordingPartner(true);
+    } catch (error) {
+      setRecordingError(error instanceof Error ? error.message : "Could not access microphone.");
+      setIsRecordingPartner(false);
+    }
+  }, [handlePartnerRecordingStop, isRecordingPartner, speakingModeEnabled, stopPartnerRecorder]);
+
+  const handleSuggestionSelect = useCallback((suggestion: string) => {
+    setInput(suggestion);
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(suggestion).catch(() => undefined);
+    }
+  }, []);
+
+  useEffect(
+    () => () => {
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== "inactive") {
+        recorder.stop();
+      }
+      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    },
+    []
+  );
+
   return (
     <div className="flex flex-col gap-4">
       <div className="relative overflow-hidden rounded-3xl border border-border/60 bg-card/40 p-4 md:p-6 animate-fade-in">
@@ -353,7 +473,13 @@ export function Chat({
 
           <div className="space-y-6">
             {messages.map((m) => {
-              const roleStyle = getRoleStyle(m.role);
+              const partnerSpeaker =
+                m.role === "user" &&
+                typeof (m as { metadata?: { speaker?: string } }).metadata?.speaker === "string" &&
+                (m as { metadata?: { speaker?: string } }).metadata?.speaker === "partner";
+              const roleStyle = partnerSpeaker
+                ? { ...getRoleStyle(m.role), label: "Partner" }
+                : getRoleStyle(m.role);
               const normalizedParts = (
                 m.parts?.length
                   ? (m.parts as MessagePart[])
@@ -399,6 +525,7 @@ export function Chat({
                           : undefined,
                         submittingToolIds,
                         markSubmitting,
+                        onSuggestionSelect: handleSuggestionSelect,
                       });
                       if (!rendered) {
                         return null;
@@ -447,23 +574,40 @@ export function Chat({
 
       <form onSubmit={handleSubmit} className="flex flex-col gap-2">
         <div className="glass flex items-center gap-2 rounded-2xl p-2 shadow-[0_18px_60px_-36px_rgba(0,0,0,0.6)]">
+          {speakingModeEnabled ? (
+            <Button
+              type="button"
+              variant={isRecordingPartner ? "destructive" : "outline"}
+              className="px-4"
+              disabled={isTranscribingPartner || isLoading}
+              onClick={() => {
+                void togglePartnerRecording();
+              }}
+            >
+              {isRecordingPartner ? "Stop Mic" : isTranscribingPartner ? "Transcribing..." : "Partner Mic"}
+            </Button>
+          ) : null}
           <Input
             value={input}
             onChange={handleInputChange}
             placeholder={placeholder}
             className="h-12 flex-1 border-transparent bg-transparent text-base shadow-none focus:border-transparent focus:ring-0"
-            disabled={isLoading}
+            disabled={isLoading || isTranscribingPartner}
           />
           <Button
             type="submit"
             variant="accent"
             size="lg"
             className="px-6"
-            disabled={!input || !input.trim() || isLoading}
+            disabled={!input || !input.trim() || isLoading || isTranscribingPartner}
           >
             {isLoading ? t("assistant.sending") : t("assistant.send")}
           </Button>
         </div>
+        {speakingModeEnabled && isRecordingPartner ? (
+          <div className="text-xs text-destructive">Recording partner speech… press Stop Mic to transcribe.</div>
+        ) : null}
+        {recordingError ? <div className="text-xs text-destructive">{recordingError}</div> : null}
       </form>
     </div>
   );

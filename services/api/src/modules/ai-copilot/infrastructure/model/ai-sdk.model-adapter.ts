@@ -1,6 +1,6 @@
 import { Injectable, Logger } from "@nestjs/common";
 import type { EnvService } from "@corely/config";
-import { streamText, convertToModelMessages, stepCountIs, validateUIMessages } from "ai";
+import { streamText, convertToModelMessages, stepCountIs, tool, validateUIMessages } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { LanguageModelPort } from "../../application/ports/language-model.port";
@@ -11,13 +11,44 @@ import type { AuditPort } from "../../application/ports/audit.port";
 import type { OutboxPort } from "@corely/kernel";
 import { buildCollectInputsTool } from "../tools/interactive-tools";
 import { type CopilotUIMessage } from "../../domain/types/ui-message";
-import { CopilotDataPartSchemas } from "@corely/contracts";
+import {
+  CopilotDataPartSchemas,
+  SpeakingAssistantAssistResultSchema,
+  type SpeakingAssistantConfig,
+} from "@corely/contracts";
 import { type ObservabilityPort, type ObservabilitySpanRef } from "@corely/kernel";
 import { type LanguageModelUsage, type StreamTextResult } from "ai";
 import { type WorkspaceKind, PromptRegistry } from "@corely/prompts";
 import { PromptUsageLogger } from "../../../../shared/prompts/prompt-usage.logger";
 import { buildPromptContext } from "../../../../shared/prompts/prompt-context";
 import { copilotMessageMetadataSchema } from "../../application/validation/copilot-message-metadata.schema";
+
+const buildSpeakingAssistantSystemPrompt = (config: SpeakingAssistantConfig) => {
+  const sameLanguage = config.inputLang === config.replyLang;
+  const translationRule = config.showTranslation
+    ? sameLanguage
+      ? `Set "translation" to a short paraphrase/clarification in ${config.replyLang}.`
+      : `Set "translation" to the meaning in ${config.replyLang} (or English fallback if needed).`
+    : 'Set "translation" to undefined.';
+
+  const modeRule = sameLanguage
+    ? "Coach mode: suggestions must improve phrasing, clarity, politeness, and confidence while staying natural."
+    : "Interpreter mode: suggestions must be direct, useful replies in the reply language.";
+
+  return [
+    "You are a speaking assistant for live conversations.",
+    "The latest user message is what the partner said.",
+    `Input language: ${config.inputLang}. Reply language: ${config.replyLang}.`,
+    `Tone: ${config.tone}. Suggestions count: ${config.suggestionsCount}.`,
+    modeRule,
+    translationRule,
+    "You MUST call the tool `speaking_assist` exactly once with valid schema output.",
+    "Suggestions must always be present and practical.",
+    "If uncertain/ambiguous, include at least one clarifying-question suggestion.",
+    "Do not invent facts.",
+    "After the tool call, provide a brief 1-2 sentence assistant reply in the reply language.",
+  ].join("\n");
+};
 
 @Injectable()
 export class AiSdkModelAdapter implements LanguageModelPort {
@@ -53,6 +84,7 @@ export class AiSdkModelAdapter implements LanguageModelPort {
     workspaceKind?: WorkspaceKind;
     environment?: string;
     observability: ObservabilitySpanRef;
+    speakingConfig?: SpeakingAssistantConfig;
   }): Promise<{ result: StreamTextResult<any, any>; usage?: LanguageModelUsage }> {
     const toolTenantId = params.toolTenantId ?? params.tenantId;
     const aiTools = buildAiTools(params.tools, {
@@ -72,56 +104,79 @@ export class AiSdkModelAdapter implements LanguageModelPort {
 
     const model = provider === "anthropic" ? this.anthropic(modelId) : this.openai(modelId);
 
-    const promptContext = buildPromptContext({
-      env: this.env,
-      tenantId: toolTenantId,
-      workspaceKind: params.workspaceKind,
-      environmentOverride: params.environment,
-    });
+    let systemPromptText: string;
+    let toolset: Record<string, any>;
 
-    const systemPrompt = this.promptRegistry.render("copilot.system", promptContext, {
-      CUSTOMER_SEARCH_TOOL: "customer_search",
-      INVOICE_CREATE_FROM_CUSTOMER_TOOL: "invoice_create_from_customer",
-      COLLECT_INPUTS_TOOL: "collect_inputs",
-    });
-    this.observability.setAttributes(params.observability, {
-      "prompt.id": systemPrompt.promptId,
-      "prompt.version": systemPrompt.promptVersion,
-      "prompt.hash": systemPrompt.promptHash,
-    });
-    this.promptUsageLogger.logUsage({
-      promptId: systemPrompt.promptId,
-      promptVersion: systemPrompt.promptVersion,
-      promptHash: systemPrompt.promptHash,
-      modelId,
-      provider,
-      tenantId: toolTenantId,
-      userId: params.userId,
-      runId: params.runId,
-      purpose: "copilot.system",
-    });
+    if (params.speakingConfig) {
+      const speakingAssistTool = tool({
+        description:
+          "Capture translation + reply suggestions for speaking assistant mode. Return valid schema.",
+        inputSchema: SpeakingAssistantAssistResultSchema,
+        execute: async (input) => input,
+      });
 
-    const collectInputsDescription = this.promptRegistry.render(
-      "copilot.collect_inputs.description",
-      promptContext,
-      {}
-    );
-    this.promptUsageLogger.logUsage({
-      promptId: collectInputsDescription.promptId,
-      promptVersion: collectInputsDescription.promptVersion,
-      promptHash: collectInputsDescription.promptHash,
-      modelId,
-      provider,
-      tenantId: toolTenantId,
-      userId: params.userId,
-      runId: params.runId,
-      purpose: "copilot.tool.collect_inputs",
-    });
+      systemPromptText = buildSpeakingAssistantSystemPrompt(params.speakingConfig);
+      toolset = {
+        speaking_assist: speakingAssistTool,
+      };
 
-    const toolset = {
-      ...aiTools,
-      collect_inputs: buildCollectInputsTool(collectInputsDescription.content),
-    };
+      this.observability.setAttributes(params.observability, {
+        "prompt.id": "speaking-assistant.system",
+        "prompt.version": "1",
+      });
+    } else {
+      const promptContext = buildPromptContext({
+        env: this.env,
+        tenantId: toolTenantId,
+        workspaceKind: params.workspaceKind,
+        environmentOverride: params.environment,
+      });
+
+      const systemPrompt = this.promptRegistry.render("copilot.system", promptContext, {
+        CUSTOMER_SEARCH_TOOL: "customer_search",
+        INVOICE_CREATE_FROM_CUSTOMER_TOOL: "invoice_create_from_customer",
+        COLLECT_INPUTS_TOOL: "collect_inputs",
+      });
+      this.observability.setAttributes(params.observability, {
+        "prompt.id": systemPrompt.promptId,
+        "prompt.version": systemPrompt.promptVersion,
+        "prompt.hash": systemPrompt.promptHash,
+      });
+      this.promptUsageLogger.logUsage({
+        promptId: systemPrompt.promptId,
+        promptVersion: systemPrompt.promptVersion,
+        promptHash: systemPrompt.promptHash,
+        modelId,
+        provider,
+        tenantId: toolTenantId,
+        userId: params.userId,
+        runId: params.runId,
+        purpose: "copilot.system",
+      });
+
+      const collectInputsDescription = this.promptRegistry.render(
+        "copilot.collect_inputs.description",
+        promptContext,
+        {}
+      );
+      this.promptUsageLogger.logUsage({
+        promptId: collectInputsDescription.promptId,
+        promptVersion: collectInputsDescription.promptVersion,
+        promptHash: collectInputsDescription.promptHash,
+        modelId,
+        provider,
+        tenantId: toolTenantId,
+        userId: params.userId,
+        runId: params.runId,
+        purpose: "copilot.tool.collect_inputs",
+      });
+
+      toolset = {
+        ...aiTools,
+        collect_inputs: buildCollectInputsTool(collectInputsDescription.content),
+      };
+      systemPromptText = systemPrompt.content;
+    }
 
     this.logger.debug(`Starting streamText with ${Object.keys(toolset).length} tools`);
 
@@ -131,7 +186,7 @@ export class AiSdkModelAdapter implements LanguageModelPort {
       parts: [
         {
           type: "text" as const,
-          text: systemPrompt.content,
+          text: systemPromptText,
         },
       ],
     };

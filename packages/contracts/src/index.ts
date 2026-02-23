@@ -102,6 +102,7 @@ export * from "./platform";
 export * from "./copilot/collect-inputs.schema";
 export * from "./copilot/chat.schema";
 export * from "./copilot/chat-history.schema";
+export * from "./speaking-assistant";
 export * from "./cash-management";
 export * from "./todos";
 export * from "./ai/richtext";

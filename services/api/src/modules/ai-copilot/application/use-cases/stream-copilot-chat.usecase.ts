@@ -18,6 +18,7 @@ import { type ObservabilityPort } from "@corely/kernel";
 import { type CopilotContextBuilder } from "../services/copilot-context.builder";
 import { type CopilotTaskStateTracker } from "../services/copilot-task-state.service";
 import { type WorkspaceKind } from "@corely/prompts";
+import { type SpeakingAssistantConfig } from "@corely/contracts";
 import {
   extractAssistantText,
   extractLatestUserInput,
@@ -61,6 +62,7 @@ export class StreamCopilotChatUseCase {
     modelProvider?: string;
     trigger?: string;
     toolTenantId?: string;
+    speakingConfig?: SpeakingAssistantConfig;
   }): Promise<void> {
     const { tenantId, userId, idempotencyKey } = params;
     const incomingMessages = this.ensureMessageIds(
@@ -267,6 +269,7 @@ export class StreamCopilotChatUseCase {
               workspaceKind: params.workspaceKind,
               environment: params.environment,
               observability: modelSpan,
+              speakingConfig: params.speakingConfig,
             });
 
             if (usage) {

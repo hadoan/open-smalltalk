@@ -23,7 +23,15 @@ import {
   DialogHeader,
   DialogTitle,
   Input,
+  Label,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  Switch,
 } from "@corely/ui";
+import { type SpeakingAssistantConfig } from "@corely/contracts";
 import {
   listCopilotThreads,
   searchCopilotThreads,
@@ -31,6 +39,12 @@ import {
   createCopilotThread,
   type CopilotThreadSearchResult,
 } from "@/lib/copilot-api";
+import {
+  SPEAKING_ASSISTANT_CONFIG_STORAGE_KEY,
+  SPEAKING_ASSISTANT_MODE_STORAGE_KEY,
+  defaultSpeakingAssistantConfig,
+  parseSpeakingAssistantConfig,
+} from "@/lib/speaking-assistant-api";
 import { Chat, type Suggestion } from "@/shared/components/Chat";
 import { cn } from "@/shared/lib/utils";
 import { useTranslation } from "react-i18next";
@@ -55,6 +69,21 @@ const THREAD_GROUP_LABELS: Record<ThreadGroupKey, string> = {
   week: "This week",
   older: "Older",
 };
+
+const LISTENING_LANGUAGE_OPTIONS = [
+  { value: "auto", label: "Auto detect" },
+  { value: "en", label: "English" },
+  { value: "de", label: "German" },
+  { value: "fr", label: "French" },
+  { value: "es", label: "Spanish" },
+  { value: "it", label: "Italian" },
+  { value: "pt", label: "Portuguese" },
+  { value: "ja", label: "Japanese" },
+  { value: "ko", label: "Korean" },
+  { value: "zh", label: "Chinese" },
+];
+
+const REPLY_LANGUAGE_OPTIONS = LISTENING_LANGUAGE_OPTIONS.filter((item) => item.value !== "auto");
 
 const getThreadGroupKey = (isoDate: string): ThreadGroupKey => {
   const date = new Date(isoDate);
@@ -87,6 +116,26 @@ export default function AssistantPage() {
     yesterday: true,
     week: true,
     older: true,
+  });
+  const [speakingMode, setSpeakingMode] = useState<boolean>(() => {
+    if (typeof window === "undefined") {
+      return false;
+    }
+    return window.localStorage.getItem(SPEAKING_ASSISTANT_MODE_STORAGE_KEY) === "true";
+  });
+  const [speakingConfig, setSpeakingConfig] = useState<SpeakingAssistantConfig>(() => {
+    if (typeof window === "undefined") {
+      return defaultSpeakingAssistantConfig();
+    }
+    const raw = window.localStorage.getItem(SPEAKING_ASSISTANT_CONFIG_STORAGE_KEY);
+    if (!raw) {
+      return defaultSpeakingAssistantConfig();
+    }
+    try {
+      return parseSpeakingAssistantConfig(JSON.parse(raw));
+    } catch {
+      return defaultSpeakingAssistantConfig();
+    }
   });
 
   useEffect(() => {
@@ -181,6 +230,15 @@ export default function AssistantPage() {
   }, [threadsQuery.data?.items]);
 
   const activeThreadTitle = threadQuery.data?.thread.title ?? t("assistant.title");
+  const speakingRequestData = useMemo(
+    () =>
+      speakingMode
+        ? {
+            speakingAssistant: speakingConfig,
+          }
+        : undefined,
+    [speakingConfig, speakingMode]
+  );
 
   const openThread = (id: string) => {
     navigate(`/assistant/t/${id}`);
@@ -210,6 +268,38 @@ export default function AssistantPage() {
       void queryClient.invalidateQueries({ queryKey: ["assistant", "thread", threadId] });
     }
   };
+
+  const updateSpeakingConfig = (patch: Partial<SpeakingAssistantConfig>) => {
+    setSpeakingConfig((current) => {
+      const languagesChanged =
+        patch.inputLang !== undefined || patch.replyLang !== undefined;
+      const nextBase = {
+        ...current,
+        ...patch,
+      };
+      const next = languagesChanged && patch.showTranslation === undefined
+        ? {
+            ...nextBase,
+            showTranslation: nextBase.inputLang !== nextBase.replyLang,
+          }
+        : nextBase;
+      return parseSpeakingAssistantConfig(next);
+    });
+  };
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    window.localStorage.setItem(SPEAKING_ASSISTANT_MODE_STORAGE_KEY, String(speakingMode));
+  }, [speakingMode]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    window.localStorage.setItem(SPEAKING_ASSISTANT_CONFIG_STORAGE_KEY, JSON.stringify(speakingConfig));
+  }, [speakingConfig]);
 
   return (
     <div className="flex h-[calc(100vh-3.5rem)] lg:h-screen" data-testid="assistant-chat">
@@ -307,8 +397,23 @@ export default function AssistantPage() {
               </h1>
               <p className="text-sm text-muted-foreground">{t("assistant.subtitle")}</p>
             </div>
+            <Button
+              className="hidden md:inline-flex"
+              variant={speakingMode ? "accent" : "outline"}
+              size="sm"
+              onClick={() => setSpeakingMode((current) => !current)}
+            >
+              {speakingMode ? "Speaking Mode On" : "Speaking Mode Off"}
+            </Button>
             <div className="ml-auto md:hidden">
               <div className="flex items-center gap-2">
+                <Button
+                  variant={speakingMode ? "accent" : "outline"}
+                  size="sm"
+                  onClick={() => setSpeakingMode((current) => !current)}
+                >
+                  Speak
+                </Button>
                 <Button
                   variant="outline"
                   size="sm"
@@ -330,18 +435,143 @@ export default function AssistantPage() {
         </header>
 
         <main className="flex-1 overflow-y-auto">
+          {speakingMode ? (
+            <div className="mx-auto max-w-5xl px-4 pt-4">
+              <div className="grid gap-4 rounded-2xl border border-border/60 bg-card/60 p-4 md:grid-cols-2">
+                <div className="space-y-2">
+                  <Label className="text-xs uppercase tracking-[0.08em] text-muted-foreground">
+                    Listening language
+                  </Label>
+                  <Select
+                    value={speakingConfig.inputLang}
+                    onValueChange={(value) => updateSpeakingConfig({ inputLang: value })}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {LISTENING_LANGUAGE_OPTIONS.map((option) => (
+                        <SelectItem key={option.value} value={option.value}>
+                          {option.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-2">
+                  <Label className="text-xs uppercase tracking-[0.08em] text-muted-foreground">
+                    Reply language
+                  </Label>
+                  <Select
+                    value={speakingConfig.replyLang}
+                    onValueChange={(value) => updateSpeakingConfig({ replyLang: value })}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {REPLY_LANGUAGE_OPTIONS.map((option) => (
+                        <SelectItem key={option.value} value={option.value}>
+                          {option.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-2">
+                  <Label className="text-xs uppercase tracking-[0.08em] text-muted-foreground">
+                    Tone
+                  </Label>
+                  <Select
+                    value={speakingConfig.tone}
+                    onValueChange={(value: SpeakingAssistantConfig["tone"]) =>
+                      updateSpeakingConfig({ tone: value })
+                    }
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="casual">Casual</SelectItem>
+                      <SelectItem value="polite">Polite</SelectItem>
+                      <SelectItem value="formal">Formal</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-2">
+                  <Label className="text-xs uppercase tracking-[0.08em] text-muted-foreground">
+                    Suggestions count
+                  </Label>
+                  <Select
+                    value={String(speakingConfig.suggestionsCount)}
+                    onValueChange={(value) =>
+                      updateSpeakingConfig({ suggestionsCount: Number(value) })
+                    }
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {Array.from({ length: 8 }).map((_, index) => {
+                        const value = String(index + 1);
+                        return (
+                          <SelectItem key={value} value={value}>
+                            {value}
+                          </SelectItem>
+                        );
+                      })}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="flex items-center justify-between rounded-xl border border-border/60 bg-background/60 px-3 py-2">
+                  <div>
+                    <div className="text-sm font-medium text-foreground">Show translation</div>
+                    <div className="text-xs text-muted-foreground">
+                      In same-language mode this becomes a paraphrase/clarification.
+                    </div>
+                  </div>
+                  <Switch
+                    checked={speakingConfig.showTranslation}
+                    onCheckedChange={(checked) => updateSpeakingConfig({ showTranslation: checked })}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between rounded-xl border border-border/60 bg-background/60 px-3 py-2">
+                  <div>
+                    <div className="text-sm font-medium text-foreground">Privacy mode</div>
+                    <div className="text-xs text-muted-foreground">
+                      Audio is transcribed transiently and not stored.
+                    </div>
+                  </div>
+                  <Switch
+                    checked={speakingConfig.privacyMode}
+                    onCheckedChange={(checked) => updateSpeakingConfig({ privacyMode: checked })}
+                  />
+                </div>
+              </div>
+            </div>
+          ) : null}
+
           <div className="mx-auto max-w-5xl px-4 py-6" data-testid="assistant-messages">
             <Chat
               key={threadId ?? "new-thread"}
-              activeModule="assistant"
+              activeModule={speakingMode ? "speaking-assistant" : "assistant"}
               locale={i18n.language}
               runId={threadId}
               runIdMode="controlled"
               onRunIdResolved={handleRunResolved}
               onConversationUpdated={handleConversationUpdated}
               focusMessageId={focusedMessageId}
-              placeholder={t("assistant.placeholder")}
-              suggestions={suggestions}
+              requestData={speakingRequestData}
+              speakingConfig={speakingMode ? speakingConfig : undefined}
+              placeholder={
+                speakingMode ? "Type your own reply or use Partner Mic…" : t("assistant.placeholder")
+              }
+              suggestions={speakingMode ? [] : suggestions}
               emptyStateTitle={t("assistant.emptyStateTitle")}
               emptyStateDescription={t("assistant.emptyStateDescription")}
             />

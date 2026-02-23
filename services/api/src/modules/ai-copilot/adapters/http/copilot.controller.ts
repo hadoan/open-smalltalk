@@ -8,6 +8,8 @@ import {
   Req,
   Res,
   UseGuards,
+  UseInterceptors,
+  UploadedFile,
   BadRequestException,
   Logger,
 } from "@nestjs/common";
@@ -17,6 +19,8 @@ import {
   ListCopilotThreadMessagesRequestSchema,
   ListCopilotThreadsRequestSchema,
   SearchCopilotThreadsRequestSchema,
+  SpeakingAssistantConfigSchema,
+  type SpeakingAssistantConfig,
 } from "@corely/contracts";
 import { CopilotChatRequestDto } from "./copilot.dto";
 import { StreamCopilotChatUseCase } from "../../application/use-cases/stream-copilot-chat.usecase";
@@ -34,6 +38,8 @@ import { GetCopilotThreadUseCase } from "../../application/use-cases/get-copilot
 import { ListCopilotThreadMessagesUseCase } from "../../application/use-cases/list-copilot-thread-messages.usecase";
 import { SearchCopilotMessagesUseCase } from "../../application/use-cases/search-copilot-messages.usecase";
 import { CreateCopilotThreadUseCase } from "../../application/use-cases/create-copilot-thread.usecase";
+import { TranscribeAudioUseCase } from "../../application/use-cases/transcribe-audio.usecase";
+import { FileInterceptor } from "@nestjs/platform-express";
 
 type AuthedRequest = Request & { tenantId?: string; user?: { userId?: string }; traceId?: string };
 
@@ -51,6 +57,7 @@ export class CopilotController {
     private readonly listThreadMessagesUseCase: ListCopilotThreadMessagesUseCase,
     private readonly searchMessagesUseCase: SearchCopilotMessagesUseCase,
     private readonly createThreadUseCase: CreateCopilotThreadUseCase,
+    private readonly transcribeAudioUseCase: TranscribeAudioUseCase,
     private readonly env: EnvService
   ) {
     this.logger.debug("CopilotController instantiated");
@@ -177,6 +184,25 @@ export class CopilotController {
       modelProvider: this.env.AI_MODEL_PROVIDER,
       trigger: body.trigger,
       toolTenantId: context.toolTenantId,
+      speakingConfig: this.resolveSpeakingConfig(body.requestData?.speakingAssistant),
+    });
+  }
+
+  @Post("transcribe")
+  @UseGuards(IdentityAuthGuard, TenantGuard)
+  @UseInterceptors(FileInterceptor("audio"))
+  async transcribe(
+    @UploadedFile() file: { buffer?: Buffer; mimetype?: string } | undefined,
+    @Body("inputLang") inputLang: string | undefined
+  ) {
+    if (!file?.buffer?.length) {
+      throw new BadRequestException("Missing audio file");
+    }
+
+    return this.transcribeAudioUseCase.execute({
+      bytes: file.buffer,
+      inputLang: inputLang || "auto",
+      contentType: file.mimetype,
     });
   }
 
@@ -282,7 +308,16 @@ export class CopilotController {
       modelProvider: this.env.AI_MODEL_PROVIDER,
       trigger: body.trigger,
       toolTenantId: context.toolTenantId,
+      speakingConfig: this.resolveSpeakingConfig(body.requestData?.speakingAssistant),
     });
+  }
+
+  private resolveSpeakingConfig(value: unknown): SpeakingAssistantConfig | undefined {
+    const parsed = SpeakingAssistantConfigSchema.safeParse(value);
+    if (!parsed.success) {
+      return undefined;
+    }
+    return parsed.data;
   }
 
   private resolveContext(req: AuthedRequest): {

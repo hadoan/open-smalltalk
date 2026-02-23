@@ -1,4 +1,8 @@
 import { z } from "zod";
+import {
+  SpeakingAssistantConfigSchema,
+  SpeakingAssistantAssistResultSchema,
+} from "../speaking-assistant";
 
 export const CopilotTextPartSchema = z.object({
   type: z.literal("text"),
@@ -60,11 +64,20 @@ export const CopilotDataMessageIdSchema = z.object({
 export const CopilotDataPartSchemas = {
   run: CopilotDataRunSchema,
   "message-id": CopilotDataMessageIdSchema,
+  "speaking-assist": SpeakingAssistantAssistResultSchema,
+  "transcription-status": z.object({
+    status: z.enum(["idle", "recording", "uploading", "transcribed", "error"]),
+    text: z.string().optional(),
+    language: z.string().optional(),
+    message: z.string().optional(),
+  }),
 } as const;
 
 export type CopilotDataTypes = {
   run: z.infer<typeof CopilotDataRunSchema>;
   "message-id": z.infer<typeof CopilotDataMessageIdSchema>;
+  "speaking-assist": z.infer<typeof SpeakingAssistantAssistResultSchema>;
+  "transcription-status": z.infer<typeof CopilotDataPartSchemas["transcription-status"]>;
 };
 
 export const CopilotDataPartSchema = z.union([
@@ -78,6 +91,18 @@ export const CopilotDataPartSchema = z.union([
     type: z.literal("data-message-id"),
     id: z.string().optional(),
     data: CopilotDataMessageIdSchema,
+    transient: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal("data-speaking-assist"),
+    id: z.string().optional(),
+    data: SpeakingAssistantAssistResultSchema,
+    transient: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal("data-transcription-status"),
+    id: z.string().optional(),
+    data: CopilotDataPartSchemas["transcription-status"],
     transient: z.boolean().optional(),
   }),
 ]);
@@ -116,6 +141,7 @@ export const CopilotChatRequestSchema = z.object({
       locale: z.string().optional(),
       activeModule: z.string().optional(),
       modelHint: z.string().optional(),
+      speakingAssistant: SpeakingAssistantConfigSchema.optional(),
     })
     .optional(),
   trigger: z.enum(["submit-message", "regenerate-message", "resume-stream"]).optional(),

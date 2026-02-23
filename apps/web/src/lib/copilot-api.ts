@@ -53,6 +53,7 @@ export interface CopilotOptionsInput {
   runId?: string;
   runIdMode?: "persisted" | "controlled";
   onData?: (data: unknown) => void;
+  requestData?: Record<string, unknown>;
 }
 
 const RUN_ID_STORAGE_KEY = "copilot:run";
@@ -242,8 +243,15 @@ export const useCopilotChatOptions = (
   }, [workspaceId]);
 
   const transport = useMemo(
-    () =>
-      new DefaultChatTransport<CopilotChatMessage>({
+    () => {
+      const requestData = {
+        tenantId,
+        locale: input.locale || "en",
+        activeModule: input.activeModule,
+        ...(input.requestData ?? {}),
+      };
+
+      return new DefaultChatTransport<CopilotChatMessage>({
         api: `${apiBase}/copilot/chat`,
         headers: async () => ({
           ...getAuthHeaders(),
@@ -252,11 +260,7 @@ export const useCopilotChatOptions = (
         body: {
           id: runId || undefined,
           threadId: runId || undefined,
-          requestData: {
-            tenantId,
-            locale: input.locale || "en",
-            activeModule: input.activeModule,
-          },
+          requestData,
         },
         prepareSendMessagesRequest: async ({ messages, trigger, messageId }) => {
           const idempotencyKey = createIdempotencyKey();
@@ -274,17 +278,14 @@ export const useCopilotChatOptions = (
               threadId: runId || undefined,
               trigger,
               messageId,
-              requestData: {
-                tenantId,
-                locale: input.locale || "en",
-                activeModule: input.activeModule,
-              },
+              requestData,
               message: latestMessage,
             },
           };
         },
-      }),
-    [apiBase, getAuthHeaders, input.activeModule, input.locale, runId, tenantId]
+      });
+    },
+    [apiBase, getAuthHeaders, input.activeModule, input.locale, input.requestData, runId, tenantId]
   );
 
   const options: UseChatOptions<CopilotChatMessage> = useMemo(
