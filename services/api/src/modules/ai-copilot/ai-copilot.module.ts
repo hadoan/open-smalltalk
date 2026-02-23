@@ -51,6 +51,8 @@ import {
 } from "./application/ports/audio-transcription.port";
 import { TranscribeAudioUseCase } from "./application/use-cases/transcribe-audio.usecase";
 import { AiSdkAudioTranscriptionAdapter } from "./infrastructure/transcription/ai-sdk-audio-transcription.adapter";
+import { RealtimeTranscriptionSessionService } from "./application/services/realtime-transcription-session.service";
+import { SseStreamFactory } from "../../shared/sse";
 
 @Module({
   imports: [
@@ -164,6 +166,8 @@ import { AiSdkAudioTranscriptionAdapter } from "./infrastructure/transcription/a
     },
     CopilotContextBuilder,
     CopilotTaskStateTracker,
+    RealtimeTranscriptionSessionService,
+    SseStreamFactory,
     TranscribeAudioUseCase,
     {
       provide: AUDIO_TRANSCRIPTION_PORT,

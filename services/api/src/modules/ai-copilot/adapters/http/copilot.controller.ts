@@ -12,6 +12,7 @@ import {
   UploadedFile,
   BadRequestException,
   Logger,
+  Sse,
 } from "@nestjs/common";
 import type { Response, Request } from "express";
 import {
@@ -40,6 +41,14 @@ import { SearchCopilotMessagesUseCase } from "../../application/use-cases/search
 import { CreateCopilotThreadUseCase } from "../../application/use-cases/create-copilot-thread.usecase";
 import { TranscribeAudioUseCase } from "../../application/use-cases/transcribe-audio.usecase";
 import { FileInterceptor } from "@nestjs/platform-express";
+import type { Observable } from "rxjs";
+import type { MessageEvent } from "@nestjs/common";
+import { randomUUID } from "crypto";
+import { SseStreamFactory } from "../../../../shared/sse";
+import {
+  RealtimeTranscriptionSessionService,
+  type RealtimeTranscriptionSessionSnapshot,
+} from "../../application/services/realtime-transcription-session.service";
 
 type AuthedRequest = Request & { tenantId?: string; user?: { userId?: string }; traceId?: string };
 
@@ -58,6 +67,8 @@ export class CopilotController {
     private readonly searchMessagesUseCase: SearchCopilotMessagesUseCase,
     private readonly createThreadUseCase: CreateCopilotThreadUseCase,
     private readonly transcribeAudioUseCase: TranscribeAudioUseCase,
+    private readonly realtimeTranscriptionSessions: RealtimeTranscriptionSessionService,
+    private readonly sseStreamFactory: SseStreamFactory,
     private readonly env: EnvService
   ) {
     this.logger.debug("CopilotController instantiated");
@@ -193,6 +204,7 @@ export class CopilotController {
   @UseInterceptors(FileInterceptor("audio"))
   async transcribe(
     @UploadedFile() file: { buffer?: Buffer; mimetype?: string } | undefined,
+    @Body("partnerLang") partnerLang: string | undefined,
     @Body("inputLang") inputLang: string | undefined
   ) {
     if (!file?.buffer?.length) {
@@ -201,8 +213,110 @@ export class CopilotController {
 
     return this.transcribeAudioUseCase.execute({
       bytes: file.buffer,
-      inputLang: inputLang || "auto",
+      inputLang: partnerLang || inputLang || "auto",
       contentType: file.mimetype,
+    });
+  }
+
+  @Post("transcribe/sessions")
+  @UseGuards(IdentityAuthGuard, TenantGuard)
+  async startRealtimeTranscriptionSession(@Req() req: AuthedRequest) {
+    const context = this.resolveContext(req);
+    const sessionId = randomUUID();
+    return this.realtimeTranscriptionSessions.startSession({
+      tenantId: context.tenantId,
+      userId: context.userId,
+      sessionId,
+    });
+  }
+
+  @Post("transcribe/sessions/:sessionId/chunks")
+  @UseGuards(IdentityAuthGuard, TenantGuard)
+  @UseInterceptors(FileInterceptor("audio"))
+  async uploadRealtimeTranscriptionChunk(
+    @Param("sessionId") sessionId: string,
+    @UploadedFile() file: { buffer?: Buffer; mimetype?: string } | undefined,
+    @Body("partnerLang") partnerLang: string | undefined,
+    @Body("inputLang") inputLang: string | undefined,
+    @Body("sequence") sequenceRaw: string | undefined,
+    @Req() req: AuthedRequest
+  ) {
+    if (!file?.buffer?.length) {
+      throw new BadRequestException("Missing audio file");
+    }
+    const context = this.resolveContext(req);
+    const sequence = Number.parseInt(sequenceRaw ?? "0", 10);
+    const safeSequence = Number.isFinite(sequence) && sequence > 0 ? sequence : 0;
+
+    try {
+      const result = await this.transcribeAudioUseCase.execute({
+        bytes: file.buffer,
+        inputLang: partnerLang || inputLang || "auto",
+        contentType: file.mimetype,
+      });
+      return this.realtimeTranscriptionSessions.appendChunk({
+        tenantId: context.tenantId,
+        userId: context.userId,
+        sessionId,
+        sequence: safeSequence,
+        text: result.text,
+        language: result.language,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Realtime transcription failed";
+      this.realtimeTranscriptionSessions.markError({
+        tenantId: context.tenantId,
+        userId: context.userId,
+        sessionId,
+        error: message,
+      });
+      throw error;
+    }
+  }
+
+  @Post("transcribe/sessions/:sessionId/close")
+  @UseGuards(IdentityAuthGuard, TenantGuard)
+  async closeRealtimeTranscriptionSession(
+    @Param("sessionId") sessionId: string,
+    @Req() req: AuthedRequest
+  ) {
+    const context = this.resolveContext(req);
+    return this.realtimeTranscriptionSessions.closeSession({
+      tenantId: context.tenantId,
+      userId: context.userId,
+      sessionId,
+    });
+  }
+
+  @Sse("transcribe/sessions/:sessionId/stream")
+  @UseGuards(IdentityAuthGuard, TenantGuard)
+  streamRealtimeTranscriptionSession(
+    @Param("sessionId") sessionId: string,
+    @Req() req: AuthedRequest
+  ): Observable<MessageEvent> {
+    const context = this.resolveContext(req);
+    return this.sseStreamFactory.createPollingStream<RealtimeTranscriptionSessionSnapshot>(req, {
+      event: "transcription.update",
+      intervalMs: 1_000,
+      timeoutMs: 300_000,
+      fetchSnapshot: () =>
+        Promise.resolve(
+          this.realtimeTranscriptionSessions.getSnapshot({
+            tenantId: context.tenantId,
+            userId: context.userId,
+            sessionId,
+          })
+        ),
+      isComplete: (snapshot) => snapshot.status === "closed",
+      toEnvelope: (payload) => payload,
+      emitOnChangeOnly: true,
+      hash: (snapshot) =>
+        JSON.stringify({
+          status: snapshot.status,
+          text: snapshot.text,
+          lastSequence: snapshot.lastSequence,
+          error: snapshot.error,
+        }),
     });
   }
 

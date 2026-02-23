@@ -24,31 +24,57 @@ const KnownLanguageCodeSchema = z.enum([
   "zh",
 ]);
 
+const KnownUserLanguageCodeSchema = KnownLanguageCodeSchema.exclude(["auto"]);
+
 export const LanguageCodeSchema = z
   .union([KnownLanguageCodeSchema, z.string().trim().min(1)])
   .transform((value) => value.trim());
 
+export const UserLanguageCodeSchema = z
+  .union([KnownUserLanguageCodeSchema, z.string().trim().min(1)])
+  .transform((value) => value.trim())
+  .refine((value) => value !== "auto", {
+    message: "userLang cannot be auto",
+  });
+
+const PartnerLanguageCodeSchema = LanguageCodeSchema;
+
+const migrateSpeakingAssistantConfigInput = (value: unknown): unknown => {
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+  const raw = value as Record<string, unknown>;
+  const partnerLang = raw.partnerLang ?? raw.listeningLang ?? raw.inputLang;
+  const userLang = raw.userLang ?? raw.replyLang;
+
+  return {
+    ...raw,
+    ...(partnerLang !== undefined ? { partnerLang } : {}),
+    ...(userLang !== undefined ? { userLang } : {}),
+  };
+};
+
 const SpeakingAssistantConfigInputSchema = z.object({
-  inputLang: LanguageCodeSchema.default("auto"),
-  replyLang: LanguageCodeSchema.default("en"),
+  partnerLang: PartnerLanguageCodeSchema.default("auto"),
+  userLang: UserLanguageCodeSchema.default("en"),
   showTranslation: z.boolean().optional(),
   tone: z.enum(["casual", "polite", "formal"]).default("polite"),
   suggestionsCount: z.number().int().min(1).max(8).default(4),
   privacyMode: z.boolean().default(true),
 });
 
-export const SpeakingAssistantConfigSchema = SpeakingAssistantConfigInputSchema.transform(
-  (value) => ({
+export const SpeakingAssistantConfigSchema = z
+  .preprocess(migrateSpeakingAssistantConfigInput, SpeakingAssistantConfigInputSchema)
+  .transform((value) => ({
     ...value,
-    showTranslation: value.showTranslation ?? value.inputLang !== value.replyLang,
-  })
-);
+    showTranslation: value.showTranslation ?? value.partnerLang !== value.userLang,
+  }));
 
 const IsoDateTimeStringSchema = z.string().datetime({ offset: true });
 
 export const SpeakingAssistantSuggestionSchema = z.object({
-  text: z.string().min(1),
-  gloss: z.string().optional(),
+  text: z.string().min(1).describe("Reply suggestion text in partnerLang."),
+  gloss: z.string().optional().describe("Optional gloss/explanation in userLang."),
   style: z.enum(["short", "neutral", "detailed"]).optional(),
 });
 
@@ -62,7 +88,10 @@ export const SpeakingAssistantTurnSchema = z.object({
 
 export const SpeakingAssistantAssistResultSchema = z
   .object({
-    translation: z.string().optional(),
+    translation: z
+      .string()
+      .optional()
+      .describe("Translation into userLang, or paraphrase/clarification when partnerLang=userLang."),
     suggestions: z.array(SpeakingAssistantSuggestionSchema).min(1).max(8),
     summary_update: z.string().optional(),
     key_facts_update: z.array(z.string()).optional(),

@@ -83,7 +83,7 @@ const LISTENING_LANGUAGE_OPTIONS = [
   { value: "zh", label: "Chinese" },
 ];
 
-const REPLY_LANGUAGE_OPTIONS = LISTENING_LANGUAGE_OPTIONS.filter((item) => item.value !== "auto");
+const USER_LANGUAGE_OPTIONS = LISTENING_LANGUAGE_OPTIONS.filter((item) => item.value !== "auto");
 
 const getThreadGroupKey = (isoDate: string): ThreadGroupKey => {
   const date = new Date(isoDate);
@@ -125,16 +125,16 @@ export default function AssistantPage() {
   });
   const [speakingConfig, setSpeakingConfig] = useState<SpeakingAssistantConfig>(() => {
     if (typeof window === "undefined") {
-      return defaultSpeakingAssistantConfig();
+      return defaultSpeakingAssistantConfig(i18n.language);
     }
     const raw = window.localStorage.getItem(SPEAKING_ASSISTANT_CONFIG_STORAGE_KEY);
     if (!raw) {
-      return defaultSpeakingAssistantConfig();
+      return defaultSpeakingAssistantConfig(i18n.language);
     }
     try {
-      return parseSpeakingAssistantConfig(JSON.parse(raw));
+      return parseSpeakingAssistantConfig(JSON.parse(raw), { defaultUserLang: i18n.language });
     } catch {
-      return defaultSpeakingAssistantConfig();
+      return defaultSpeakingAssistantConfig(i18n.language);
     }
   });
 
@@ -230,6 +230,13 @@ export default function AssistantPage() {
   }, [threadsQuery.data?.items]);
 
   const activeThreadTitle = threadQuery.data?.thread.title ?? t("assistant.title");
+  const userLanguageLabel =
+    USER_LANGUAGE_OPTIONS.find((option) => option.value === speakingConfig.userLang)?.label ??
+    speakingConfig.userLang;
+  const sameLanguageMode = speakingConfig.partnerLang === speakingConfig.userLang;
+  const showTranslationLabel = sameLanguageMode
+    ? "Show paraphrase/clarification"
+    : `Show translation into ${userLanguageLabel}`;
   const speakingRequestData = useMemo(
     () =>
       speakingMode
@@ -272,7 +279,7 @@ export default function AssistantPage() {
   const updateSpeakingConfig = (patch: Partial<SpeakingAssistantConfig>) => {
     setSpeakingConfig((current) => {
       const languagesChanged =
-        patch.inputLang !== undefined || patch.replyLang !== undefined;
+        patch.partnerLang !== undefined || patch.userLang !== undefined;
       const nextBase = {
         ...current,
         ...patch,
@@ -280,10 +287,10 @@ export default function AssistantPage() {
       const next = languagesChanged && patch.showTranslation === undefined
         ? {
             ...nextBase,
-            showTranslation: nextBase.inputLang !== nextBase.replyLang,
+            showTranslation: nextBase.partnerLang !== nextBase.userLang,
           }
         : nextBase;
-      return parseSpeakingAssistantConfig(next);
+      return parseSpeakingAssistantConfig(next, { defaultUserLang: i18n.language });
     });
   };
 
@@ -440,11 +447,14 @@ export default function AssistantPage() {
               <div className="grid gap-4 rounded-2xl border border-border/60 bg-card/60 p-4 md:grid-cols-2">
                 <div className="space-y-2">
                   <Label className="text-xs uppercase tracking-[0.08em] text-muted-foreground">
-                    Listening language
+                    Listening language (Partner language)
                   </Label>
+                  <div className="text-xs text-muted-foreground">
+                    What your partner speaks. Suggested replies will always use this language.
+                  </div>
                   <Select
-                    value={speakingConfig.inputLang}
-                    onValueChange={(value) => updateSpeakingConfig({ inputLang: value })}
+                    value={speakingConfig.partnerLang}
+                    onValueChange={(value) => updateSpeakingConfig({ partnerLang: value })}
                   >
                     <SelectTrigger>
                       <SelectValue />
@@ -461,17 +471,20 @@ export default function AssistantPage() {
 
                 <div className="space-y-2">
                   <Label className="text-xs uppercase tracking-[0.08em] text-muted-foreground">
-                    Reply language
+                    Your language
                   </Label>
+                  <div className="text-xs text-muted-foreground">
+                    What you read and understand. Translation and gloss are shown in this language.
+                  </div>
                   <Select
-                    value={speakingConfig.replyLang}
-                    onValueChange={(value) => updateSpeakingConfig({ replyLang: value })}
+                    value={speakingConfig.userLang}
+                    onValueChange={(value) => updateSpeakingConfig({ userLang: value })}
                   >
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {REPLY_LANGUAGE_OPTIONS.map((option) => (
+                      {USER_LANGUAGE_OPTIONS.map((option) => (
                         <SelectItem key={option.value} value={option.value}>
                           {option.label}
                         </SelectItem>
@@ -529,9 +542,11 @@ export default function AssistantPage() {
 
                 <div className="flex items-center justify-between rounded-xl border border-border/60 bg-background/60 px-3 py-2">
                   <div>
-                    <div className="text-sm font-medium text-foreground">Show translation</div>
+                    <div className="text-sm font-medium text-foreground">{showTranslationLabel}</div>
                     <div className="text-xs text-muted-foreground">
-                      In same-language mode this becomes a paraphrase/clarification.
+                      {sameLanguageMode
+                        ? "Shows an alternate phrasing for clarity in the same language."
+                        : "Shows the partner message translated into your language."}
                     </div>
                   </div>
                   <Switch

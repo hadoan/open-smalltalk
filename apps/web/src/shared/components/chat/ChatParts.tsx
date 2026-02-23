@@ -1,6 +1,7 @@
 import React from "react";
 import {
   SpeakingAssistantAssistResultSchema,
+  type SpeakingAssistantConfig,
   type CollectInputsToolInput,
   type CollectInputsToolOutput,
 } from "@corely/contracts";
@@ -55,6 +56,7 @@ export const renderPart = (
     submittingToolIds: Set<string>;
     markSubmitting: (id: string, value: boolean) => void;
     onSuggestionSelect?: (suggestion: string) => void;
+    speakingConfig?: SpeakingAssistantConfig;
   }
 ) => {
   if (part.type === "text") {
@@ -165,13 +167,20 @@ export const renderPart = (
         const parsed = SpeakingAssistantAssistResultSchema.safeParse(rawOutput);
         if (parsed.success) {
           const data = parsed.data;
+          const sameLanguage = Boolean(
+            helpers.speakingConfig &&
+              helpers.speakingConfig.partnerLang === helpers.speakingConfig.userLang
+          );
+          const translationHeading = sameLanguage
+            ? "Paraphrase / Clarification"
+            : "Translation";
           return (
             <Card className="border-accent/30 bg-background/80 shadow-[0_14px_40px_-30px_rgba(0,0,0,0.5)]">
               <CardContent className="space-y-4 p-4">
                 {data.translation ? (
                   <div className="space-y-1">
                     <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
-                      Translation
+                      {translationHeading}
                     </div>
                     <div className="rounded-xl border border-border/60 bg-muted/40 px-3 py-2 text-sm text-foreground">
                       {data.translation}
@@ -192,7 +201,7 @@ export const renderPart = (
                         onClick={() => helpers.onSuggestionSelect?.(suggestion.text)}
                       >
                         <div>{suggestion.text}</div>
-                        {suggestion.gloss ? (
+                        {!sameLanguage && suggestion.gloss ? (
                           <div className="mt-1 text-xs text-muted-foreground">{suggestion.gloss}</div>
                         ) : null}
                       </button>

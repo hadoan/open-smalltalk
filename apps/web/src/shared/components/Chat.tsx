@@ -5,11 +5,18 @@ import { Card, CardContent } from "@corely/ui";
 import { Input } from "@corely/ui";
 import { Button } from "@corely/ui";
 import { fetchCopilotHistory, useCopilotChatOptions } from "@/lib/copilot-api";
-import { transcribePartnerAudio } from "@/lib/speaking-assistant-api";
+import { authClient } from "@/lib/auth-client";
+import {
+  closeRealtimeTranscriptionSession,
+  startRealtimeTranscriptionSession,
+  subscribeRealtimeTranscriptionSession,
+  uploadRealtimeTranscriptionChunk,
+} from "@/lib/speaking-assistant-api";
 import { QuestionForm } from "@/shared/components/QuestionForm";
 import { Markdown } from "@/shared/components/Markdown";
 import { useRotatingStatusText } from "@/shared/components/chat/useRotatingStatusText";
 import { type StatusPhase } from "@/shared/components/chat/statusTexts";
+import { buildSpeakingSuggestionRequestText } from "@/shared/components/chat/speaking-context";
 import {
   type CollectInputsToolInput,
   type CollectInputsToolOutput,
@@ -50,6 +57,58 @@ export interface ChatProps {
   speakingConfig?: SpeakingAssistantConfig;
 }
 
+type SpeakerRole = "partner" | "user";
+const TRANSCRIPTION_TIMESLICE_MS = 6_000;
+const MIN_TRANSCRIPT_CHARS_FOR_SUGGEST = 12;
+
+const createLocalMessageId = (): string => {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+};
+
+const normalizeTranscriptSentence = (value: string): string =>
+  value
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const formatLiveTranscriptForDisplay = (value: string, activeSpeaker: SpeakerRole): string => {
+  const compact = value.replace(/\s+/g, " ").trim();
+  const pieces = compact
+    ? compact
+        .split(/(?<=[.!?])\s+/)
+        .map((part) => part.trim())
+        .filter(Boolean)
+    : [];
+
+  const unique: string[] = [];
+  const seen = new Set<string>();
+
+  for (const piece of pieces) {
+    const normalized = normalizeTranscriptSentence(piece);
+    if (!normalized || seen.has(normalized)) {
+      continue;
+    }
+    seen.add(normalized);
+    unique.push(piece);
+  }
+
+  const speakerLabel = activeSpeaker === "partner" ? "Partner" : "You";
+  const lines = unique.slice(-6).map((line) => `${speakerLabel}: ${line}`);
+  return lines.join("\n");
+};
+
+const shouldHideSpeakingBoilerplate = (part: MessagePart, speakingModeEnabled: boolean): boolean => {
+  if (!speakingModeEnabled || part.type !== "text") {
+    return false;
+  }
+  const text = part.text.toLowerCase();
+  return text.includes("here are a couple of suggestions for your response");
+};
+
 export function Chat({
   activeModule,
   locale = "en",
@@ -71,11 +130,18 @@ export function Chat({
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [isRecordingPartner, setIsRecordingPartner] = useState(false);
   const [isTranscribingPartner, setIsTranscribingPartner] = useState(false);
+  const [livePartnerTranscript, setLivePartnerTranscript] = useState("");
+  const [activeSpeaker, setActiveSpeaker] = useState<SpeakerRole>("partner");
   const [recordingError, setRecordingError] = useState<string | null>(null);
   const previousStatusRef = useRef<string | undefined>(undefined);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
-  const recordedChunksRef = useRef<BlobPart[]>([]);
+  const realtimeSessionIdRef = useRef<string | null>(null);
+  const realtimeSseCloseRef = useRef<(() => void) | null>(null);
+  const pendingChunkUploadsRef = useRef<Set<Promise<unknown>>>(new Set());
+  const chunkSequenceRef = useRef(0);
+  const fullTranscriptRef = useRef("");
+  const consumedTranscriptLengthRef = useRef(0);
   const speakingModeEnabled = Boolean(speakingConfig);
 
   const handleStreamData = useCallback(
@@ -116,7 +182,7 @@ export function Chat({
   const [input, setInput] = useState("");
 
   // AI SDK v3 API - manage input state ourselves
-  const messages = chat.messages ?? [];
+  const messages = useMemo(() => chat.messages ?? [], [chat.messages]);
   const sendMessage = (chat as any).sendMessage;
   const addToolResult = (chat as any).addToolResult;
   const addToolApprovalResponse = (chat as any).addToolApprovalResponse;
@@ -168,10 +234,181 @@ export function Chat({
     sendMessage({
       role: "user",
       parts: [{ type: "text" as const, text: input }],
+      metadata: speakingModeEnabled ? { speaker: "user" } : undefined,
     });
     setInput("");
     onConversationUpdated?.();
   };
+
+  const buildSuggestionRequestText = useCallback(
+    (
+      contextMessages: Array<{
+        role?: string;
+        content?: unknown;
+        parts?: Array<{ type?: string; text?: string }>;
+        metadata?: { speaker?: string; speakingRequest?: string };
+      }>
+    ) =>
+      buildSpeakingSuggestionRequestText({
+        messages: contextMessages,
+        userDraft: input,
+      }),
+    [input]
+  );
+
+  const appendTranscriptToChat = useCallback(
+    (speaker: SpeakerRole, transcriptText: string) => {
+      const text = transcriptText.trim();
+      if (!text) {
+        return null;
+      }
+      const message = {
+        id: createLocalMessageId(),
+        role: "user" as const,
+        parts: [{ type: "text" as const, text }],
+        metadata: { speaker },
+      };
+      setMessages((prev) => [...prev, message] as any);
+      onConversationUpdated?.();
+      return message;
+    },
+    [onConversationUpdated, setMessages]
+  );
+
+  const maybeSuggestFromContext = useCallback(
+    (
+      contextMessages: Array<{
+        role?: string;
+        content?: unknown;
+        parts?: Array<{ type?: string; text?: string }>;
+        metadata?: { speaker?: string; speakingRequest?: string };
+      }>
+    ) => {
+      if (!speakingModeEnabled || !sendMessage) {
+        return;
+      }
+      const requestText = buildSuggestionRequestText(contextMessages);
+      if (!requestText) {
+        return;
+      }
+      setStreamEventStarted(false);
+      setToolRequestPending(false);
+      sendMessage({
+        role: "user",
+        parts: [{ type: "text", text: requestText }],
+        metadata: {
+          speaker: "user",
+          speakingRequest: "suggest",
+        },
+      });
+      onConversationUpdated?.();
+    },
+    [buildSuggestionRequestText, onConversationUpdated, sendMessage, speakingModeEnabled]
+  );
+
+  const finalizeCurrentSpeakerTurn = useCallback(
+    (speaker: SpeakerRole): string => {
+      const fullTranscript = fullTranscriptRef.current;
+      consumedTranscriptLengthRef.current = fullTranscript.length;
+      const transcriptText = livePartnerTranscript.trim();
+      if (!transcriptText) {
+        setLivePartnerTranscript("");
+        return "";
+      }
+      appendTranscriptToChat(speaker, transcriptText);
+      setLivePartnerTranscript("");
+      return transcriptText;
+    },
+    [appendTranscriptToChat, livePartnerTranscript]
+  );
+
+  const toggleSpeakingTurn = useCallback(() => {
+    if (!speakingModeEnabled || isTranscribingPartner) {
+      return;
+    }
+    const currentSpeaker = activeSpeaker;
+    const nextSpeaker: SpeakerRole = currentSpeaker === "partner" ? "user" : "partner";
+    const finalizedText = finalizeCurrentSpeakerTurn(currentSpeaker);
+
+    if (
+      currentSpeaker === "partner" &&
+      nextSpeaker === "user" &&
+      finalizedText.length >= MIN_TRANSCRIPT_CHARS_FOR_SUGGEST
+    ) {
+      const contextMessages = [
+        ...(messages as unknown as Array<{
+          role?: string;
+          content?: unknown;
+          parts?: Array<{ type?: string; text?: string }>;
+          metadata?: { speaker?: string; speakingRequest?: string };
+        }>),
+        {
+          role: "user",
+          parts: [{ type: "text", text: finalizedText }],
+          metadata: { speaker: "partner" },
+        },
+      ];
+      maybeSuggestFromContext(contextMessages);
+    }
+
+    setActiveSpeaker(nextSpeaker);
+  }, [
+    activeSpeaker,
+    finalizeCurrentSpeakerTurn,
+    isTranscribingPartner,
+    maybeSuggestFromContext,
+    messages,
+    speakingModeEnabled,
+  ]);
+
+  const liveTranscriptDisplay = useMemo(
+    () => formatLiveTranscriptForDisplay(livePartnerTranscript, activeSpeaker),
+    [activeSpeaker, livePartnerTranscript]
+  );
+
+  const openRealtimeTranscriptionStream = useCallback(
+    (sessionId: string) => {
+      const freshAccessToken = authClient.getAccessToken() ?? accessToken;
+      realtimeSseCloseRef.current?.();
+      realtimeSseCloseRef.current = subscribeRealtimeTranscriptionSession({
+        apiBase,
+        sessionId,
+        accessToken: freshAccessToken,
+        workspaceId,
+        onUpdate: (snapshot) => {
+          const fullTranscript = snapshot.text ?? "";
+          fullTranscriptRef.current = fullTranscript;
+          const consumed = Math.min(consumedTranscriptLengthRef.current, fullTranscript.length);
+          const turnTranscript = fullTranscript.slice(consumed).trim();
+          setLivePartnerTranscript(turnTranscript);
+          if (snapshot.status === "error" && snapshot.error) {
+            setRecordingError(snapshot.error);
+          }
+        },
+        onError: (error) => {
+          setRecordingError(
+            error instanceof Error ? error.message : "Realtime transcription stream failed."
+          );
+        },
+      });
+    },
+    [accessToken, apiBase, workspaceId]
+  );
+
+  const closeRealtimeTranscriptionStream = useCallback(() => {
+    const close = realtimeSseCloseRef.current;
+    if (close) {
+      close();
+      realtimeSseCloseRef.current = null;
+    }
+  }, []);
+
+  const trackChunkUpload = useCallback((task: Promise<unknown>) => {
+    pendingChunkUploadsRef.current.add(task);
+    void task.finally(() => {
+      pendingChunkUploadsRef.current.delete(task);
+    });
+  }, []);
 
   const markSubmitting = (id: string, value: boolean) => {
     setSubmittingToolIds((prev) => {
@@ -322,56 +559,86 @@ export function Chat({
     [addToolApprovalResponse, onConversationUpdated]
   );
 
-  const stopPartnerRecorder = useCallback(() => {
-    mediaRecorderRef.current?.stop();
-    mediaRecorderRef.current = null;
+  const stopPartnerRecorder = useCallback(
+    async (opts?: { flushPartnerMessage?: boolean }) => {
+      setIsTranscribingPartner(true);
+      setIsRecordingPartner(false);
+      const recorder = mediaRecorderRef.current;
+      mediaRecorderRef.current = null;
 
-    const stream = mediaStreamRef.current;
-    if (stream) {
-      stream.getTracks().forEach((track) => track.stop());
-    }
-    mediaStreamRef.current = null;
-    setIsRecordingPartner(false);
-  }, []);
+      const stream = mediaStreamRef.current;
+      mediaStreamRef.current = null;
 
-  const handlePartnerRecordingStop = useCallback(async () => {
-    if (!recordedChunksRef.current.length) {
-      return;
-    }
-    const blob = new Blob(recordedChunksRef.current, { type: "audio/webm" });
-    recordedChunksRef.current = [];
-    setIsTranscribingPartner(true);
-    setRecordingError(null);
+      try {
+        if (recorder && recorder.state !== "inactive") {
+          await new Promise<void>((resolve) => {
+            const onStop = () => resolve();
+            recorder.addEventListener("stop", onStop, { once: true });
+            try {
+              recorder.requestData();
+            } catch {
+              // no-op
+            }
+            recorder.stop();
+          });
+        }
 
-    try {
-      const transcript = await transcribePartnerAudio({
-        audio: blob,
-        inputLang: speakingConfig?.inputLang ?? "auto",
-      });
-      const text = transcript.text.trim();
-      if (!text || !sendMessage) {
-        return;
+        while (pendingChunkUploadsRef.current.size > 0) {
+          await Promise.allSettled(Array.from(pendingChunkUploadsRef.current));
+        }
+
+        const sessionId = realtimeSessionIdRef.current;
+        realtimeSessionIdRef.current = null;
+        if (sessionId) {
+          try {
+            const closed = await closeRealtimeTranscriptionSession(sessionId);
+            fullTranscriptRef.current = closed.text ?? fullTranscriptRef.current;
+          } catch {
+            // best effort
+          }
+        }
+      } finally {
+        if (stream) {
+          stream.getTracks().forEach((track) => track.stop());
+        }
+        closeRealtimeTranscriptionStream();
+        setIsTranscribingPartner(false);
       }
 
-      setStreamEventStarted(false);
-      setToolRequestPending(false);
-      sendMessage({
-        role: "user",
-        parts: [{ type: "text", text }],
-        metadata: {
-          speaker: "partner",
-          transcriptLang: transcript.language,
-        },
-      });
-      onConversationUpdated?.();
-    } catch (error) {
-      setRecordingError(
-        error instanceof Error ? error.message : "Failed to transcribe partner audio."
-      );
-    } finally {
-      setIsTranscribingPartner(false);
-    }
-  }, [onConversationUpdated, sendMessage, speakingConfig?.inputLang]);
+      if (opts?.flushPartnerMessage) {
+        finalizeCurrentSpeakerTurn(activeSpeaker);
+      }
+    },
+    [activeSpeaker, closeRealtimeTranscriptionStream, finalizeCurrentSpeakerTurn]
+  );
+
+  const uploadChunk = useCallback(
+    async (chunk: Blob) => {
+      const sessionId = realtimeSessionIdRef.current;
+      if (!sessionId) {
+        return;
+      }
+      if (pendingChunkUploadsRef.current.size > 0) {
+        return;
+      }
+      const sequence = chunkSequenceRef.current + 1;
+      chunkSequenceRef.current = sequence;
+      const task = uploadRealtimeTranscriptionChunk({
+          sessionId,
+          audio: chunk,
+          partnerLang: speakingConfig?.partnerLang ?? "auto",
+          sequence,
+        });
+      try {
+        await task;
+      } catch (error) {
+        setRecordingError(
+          error instanceof Error ? error.message : "Failed to upload audio chunk."
+        );
+      }
+    },
+    [speakingConfig?.partnerLang]
+  );
 
   const togglePartnerRecording = useCallback(async () => {
     if (!speakingModeEnabled) {
@@ -379,33 +646,71 @@ export function Chat({
     }
 
     if (isRecordingPartner) {
-      stopPartnerRecorder();
+      await stopPartnerRecorder({ flushPartnerMessage: true });
       return;
     }
 
     try {
       setRecordingError(null);
+      setIsTranscribingPartner(true);
+      setLivePartnerTranscript("");
+      fullTranscriptRef.current = "";
+      consumedTranscriptLengthRef.current = 0;
+      chunkSequenceRef.current = 0;
+
+      const session = await startRealtimeTranscriptionSession();
+      realtimeSessionIdRef.current = session.sessionId;
+      setLivePartnerTranscript(session.text ?? "");
+      openRealtimeTranscriptionStream(session.sessionId);
+
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       mediaStreamRef.current = stream;
-      recordedChunksRef.current = [];
 
-      const recorder = new MediaRecorder(stream);
+      const preferredMimeType = [
+        "audio/webm;codecs=opus",
+        "audio/webm",
+      ].find((value) => MediaRecorder.isTypeSupported(value));
+
+      const recorder = preferredMimeType
+        ? new MediaRecorder(stream, { mimeType: preferredMimeType })
+        : new MediaRecorder(stream);
       mediaRecorderRef.current = recorder;
       recorder.ondataavailable = (event) => {
         if (event.data.size > 0) {
-          recordedChunksRef.current.push(event.data);
+          const task = uploadChunk(event.data);
+          trackChunkUpload(task);
         }
       };
-      recorder.onstop = () => {
-        void handlePartnerRecordingStop();
-      };
-      recorder.start();
+      recorder.start(TRANSCRIPTION_TIMESLICE_MS);
       setIsRecordingPartner(true);
     } catch (error) {
       setRecordingError(error instanceof Error ? error.message : "Could not access microphone.");
       setIsRecordingPartner(false);
+      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+      mediaRecorderRef.current = null;
+      const sessionId = realtimeSessionIdRef.current;
+      realtimeSessionIdRef.current = null;
+      if (sessionId) {
+        try {
+          await closeRealtimeTranscriptionSession(sessionId);
+        } catch {
+          // best effort
+        }
+      }
+      closeRealtimeTranscriptionStream();
+    } finally {
+      setIsTranscribingPartner(false);
     }
-  }, [handlePartnerRecordingStop, isRecordingPartner, speakingModeEnabled, stopPartnerRecorder]);
+  }, [
+    closeRealtimeTranscriptionStream,
+    isRecordingPartner,
+    openRealtimeTranscriptionStream,
+    speakingModeEnabled,
+    stopPartnerRecorder,
+    trackChunkUpload,
+    uploadChunk,
+  ]);
 
   const handleSuggestionSelect = useCallback((suggestion: string) => {
     setInput(suggestion);
@@ -421,8 +726,14 @@ export function Chat({
         recorder.stop();
       }
       mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+      closeRealtimeTranscriptionStream();
+      const sessionId = realtimeSessionIdRef.current;
+      realtimeSessionIdRef.current = null;
+      if (sessionId) {
+        void closeRealtimeTranscriptionSession(sessionId).catch(() => undefined);
+      }
     },
-    []
+    [closeRealtimeTranscriptionStream]
   );
 
   return (
@@ -473,10 +784,17 @@ export function Chat({
 
           <div className="space-y-6">
             {messages.map((m) => {
+              const messageMetadata = (m as {
+                metadata?: { speaker?: string; speakingRequest?: string };
+              }).metadata;
+              const isSuggestionRequestMessage = messageMetadata?.speakingRequest === "suggest";
+              if (isSuggestionRequestMessage) {
+                return null;
+              }
               const partnerSpeaker =
                 m.role === "user" &&
-                typeof (m as { metadata?: { speaker?: string } }).metadata?.speaker === "string" &&
-                (m as { metadata?: { speaker?: string } }).metadata?.speaker === "partner";
+                typeof messageMetadata?.speaker === "string" &&
+                messageMetadata?.speaker === "partner";
               const roleStyle = partnerSpeaker
                 ? { ...getRoleStyle(m.role), label: "Partner" }
                 : getRoleStyle(m.role);
@@ -487,7 +805,15 @@ export function Chat({
                     ? [{ type: "text", text: String(m.content) } as MessagePart]
                     : []
               ).filter(Boolean);
-              const visibleParts = normalizedParts.filter((part) => !part.type.startsWith("data-"));
+              const visibleParts = normalizedParts.filter((part) => {
+                if (part.type.startsWith("data-")) {
+                  return false;
+                }
+                if (shouldHideSpeakingBoilerplate(part, speakingModeEnabled)) {
+                  return false;
+                }
+                return true;
+              });
 
               if (visibleParts.length === 0) {
                 return null;
@@ -526,6 +852,7 @@ export function Chat({
                         submittingToolIds,
                         markSubmitting,
                         onSuggestionSelect: handleSuggestionSelect,
+                        speakingConfig,
                       });
                       if (!rendered) {
                         return null;
@@ -584,7 +911,18 @@ export function Chat({
                 void togglePartnerRecording();
               }}
             >
-              {isRecordingPartner ? "Stop Mic" : isTranscribingPartner ? "Transcribing..." : "Partner Mic"}
+              {isRecordingPartner ? "Stop Mic" : isTranscribingPartner ? "Starting..." : "Partner Mic"}
+            </Button>
+          ) : null}
+          {speakingModeEnabled ? (
+            <Button
+              type="button"
+              variant="outline"
+              className="px-4"
+              disabled={isTranscribingPartner || isLoading}
+              onClick={toggleSpeakingTurn}
+            >
+              {activeSpeaker === "partner" ? "Partner speaking" : "You speaking"}
             </Button>
           ) : null}
           <Input
@@ -605,7 +943,19 @@ export function Chat({
           </Button>
         </div>
         {speakingModeEnabled && isRecordingPartner ? (
-          <div className="text-xs text-destructive">Recording partner speech… press Stop Mic to transcribe.</div>
+          <div className="text-xs text-muted-foreground">
+            Recording live. Toggle speaker to mark turns. Switching to You auto-suggests.
+          </div>
+        ) : null}
+        {speakingModeEnabled && liveTranscriptDisplay ? (
+          <div className="rounded-lg border border-border/60 bg-background/40 px-3 py-2 text-xs text-muted-foreground">
+            <span className="mr-2 font-semibold uppercase tracking-[0.08em] text-foreground/80">
+              Live Transcript
+            </span>
+            <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-sans leading-relaxed">
+              {liveTranscriptDisplay}
+            </pre>
+          </div>
         ) : null}
         {recordingError ? <div className="text-xs text-destructive">{recordingError}</div> : null}
       </form>

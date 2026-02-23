@@ -14,6 +14,7 @@ import { type CopilotUIMessage } from "../../domain/types/ui-message";
 import {
   CopilotDataPartSchemas,
   SpeakingAssistantAssistResultSchema,
+  type SpeakingAssistantAssistResult,
   type SpeakingAssistantConfig,
 } from "@corely/contracts";
 import { type ObservabilityPort, type ObservabilitySpanRef } from "@corely/kernel";
@@ -23,30 +24,55 @@ import { PromptUsageLogger } from "../../../../shared/prompts/prompt-usage.logge
 import { buildPromptContext } from "../../../../shared/prompts/prompt-context";
 import { copilotMessageMetadataSchema } from "../../application/validation/copilot-message-metadata.schema";
 
-const buildSpeakingAssistantSystemPrompt = (config: SpeakingAssistantConfig) => {
-  const sameLanguage = config.inputLang === config.replyLang;
+export const normalizeSpeakingAssistToolOutput = (
+  output: SpeakingAssistantAssistResult,
+  config: SpeakingAssistantConfig
+): SpeakingAssistantAssistResult => {
+  const sameLanguage = config.partnerLang === config.userLang;
+  return {
+    ...output,
+    translation: config.showTranslation ? output.translation : undefined,
+    suggestions: output.suggestions.slice(0, config.suggestionsCount).map((suggestion) =>
+      sameLanguage ? { ...suggestion, gloss: undefined } : suggestion
+    ),
+  };
+};
+
+export const buildSpeakingAssistantSystemPrompt = (config: SpeakingAssistantConfig) => {
+  const sameLanguage = config.partnerLang === config.userLang;
   const translationRule = config.showTranslation
     ? sameLanguage
-      ? `Set "translation" to a short paraphrase/clarification in ${config.replyLang}.`
-      : `Set "translation" to the meaning in ${config.replyLang} (or English fallback if needed).`
+      ? `Set "translation" to a short paraphrase/clarification in ${config.userLang}.`
+      : `Set "translation" to the partner utterance translated into ${config.userLang}.`
     : 'Set "translation" to undefined.';
 
   const modeRule = sameLanguage
     ? "Coach mode: suggestions must improve phrasing, clarity, politeness, and confidence while staying natural."
-    : "Interpreter mode: suggestions must be direct, useful replies in the reply language.";
+    : "Interpreter mode: suggestions must be direct, useful replies for the partner.";
+
+  const glossRule = sameLanguage
+    ? 'For each suggestion, omit "gloss" by default.'
+    : `For each suggestion, set "gloss" in ${config.userLang}.`;
 
   return [
     "You are a speaking assistant for live conversations.",
-    "The latest user message is what the partner said.",
-    `Input language: ${config.inputLang}. Reply language: ${config.replyLang}.`,
+    "If the latest user message is plain text, treat it as what the partner said.",
+    "If the latest user message contains SPEAKING_SUGGESTION_REQUEST blocks, use the labels exactly:",
+    "- PARTNER_RECENT: partner utterances.",
+    "- USER_RECENT and USER_DRAFT_TO_IMPROVE: user-side replies/draft.",
+    "Never swap partner and user roles.",
+    `Partner language (listening + reply target): ${config.partnerLang}.`,
+    `User language (translation + gloss target): ${config.userLang}.`,
     `Tone: ${config.tone}. Suggestions count: ${config.suggestionsCount}.`,
     modeRule,
+    `Suggestions.text MUST be in ${config.partnerLang}.`,
+    glossRule,
     translationRule,
     "You MUST call the tool `speaking_assist` exactly once with valid schema output.",
-    "Suggestions must always be present and practical.",
+    "Suggestions must always be present, practical, and match the requested count.",
     "If uncertain/ambiguous, include at least one clarifying-question suggestion.",
     "Do not invent facts.",
-    "After the tool call, provide a brief 1-2 sentence assistant reply in the reply language.",
+    "After the tool call, provide a brief 1-2 sentence assistant reply in the user language.",
   ].join("\n");
 };
 
@@ -108,14 +134,15 @@ export class AiSdkModelAdapter implements LanguageModelPort {
     let toolset: Record<string, any>;
 
     if (params.speakingConfig) {
+      const speakingConfig = params.speakingConfig;
       const speakingAssistTool = tool({
         description:
-          "Capture translation + reply suggestions for speaking assistant mode. Return valid schema.",
+          "Capture translation/paraphrase and partner-language suggestions for speaking assistant mode.",
         inputSchema: SpeakingAssistantAssistResultSchema,
-        execute: async (input) => input,
+        execute: async (input) => normalizeSpeakingAssistToolOutput(input, speakingConfig),
       });
 
-      systemPromptText = buildSpeakingAssistantSystemPrompt(params.speakingConfig);
+      systemPromptText = buildSpeakingAssistantSystemPrompt(speakingConfig);
       toolset = {
         speaking_assist: speakingAssistTool,
       };
