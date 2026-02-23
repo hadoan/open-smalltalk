@@ -1,0 +1,260 @@
+// === CORE MULTI-TENANCY ===
+
+model Tenant {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  status    String   @default("ACTIVE") // ACTIVE, SUSPENDED, ARCHIVED
+  timeZone  String   @default("UTC")
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+
+  // Relations
+  memberships          Membership[]
+  roles                Role[]
+  apiKeys              ApiKey[]
+  refreshTokens        RefreshToken[]
+  workspaces           Workspace[]
+  legalEntities        LegalEntity[]
+  rolePermissionGrants RolePermissionGrant[]
+
+  // Platform (Apps + Templates + Packs) relations
+  appInstalls       TenantAppInstall[]
+  templateInstalls  TenantTemplateInstall[]
+  packInstalls      TenantPackInstall[]
+  menuOverrides     TenantMenuOverride[]
+  featureOverrides  TenantFeatureOverride[]
+  seededRecordMeta  SeededRecordMeta[]
+
+  @@index([createdAt])
+  @@schema("identity")
+}
+
+// === USERS ===
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String?
+  passwordHash String
+  status       String   @default("ACTIVE") // ACTIVE, INACTIVE, DELETED
+  createdAt    DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt    DateTime @updatedAt @db.Timestamptz(6)
+
+  // Relations
+  memberships         Membership[]
+  refreshTokens       RefreshToken[]
+  passwordResetTokens PasswordResetToken[]
+  workspaceMemberships WorkspaceMembership[]
+  rolePermissionGrants RolePermissionGrant[]
+
+  @@index([email])
+  @@index([createdAt])
+  @@schema("identity")
+}
+
+// === MULTI-TENANCY MEMBERSHIP ===
+
+enum RoleScope {
+  HOST
+  TENANT
+  @@schema("identity")
+}
+
+model Membership {
+  id        String   @id @default(cuid())
+  tenantId  String?
+  userId    String
+  roleId    String
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+
+  // Relations
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role   Role    @relation(fields: [roleId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, userId])
+  @@index([tenantId])
+  @@index([userId])
+  @@index([roleId])
+  @@index([tenantId, createdAt])
+  @@schema("identity")
+}
+
+// === RBAC ===
+
+model Role {
+  id        String    @id @default(cuid())
+  tenantId  String?
+  name      String
+  scope     RoleScope @default(TENANT)
+  systemKey String?   // OWNER, ADMIN, MEMBER (null for custom roles)
+  description String?
+  isSystem  Boolean   @default(false)
+  createdAt DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @db.Timestamptz(6)
+
+  // Relations
+  tenant              Tenant?             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  memberships         Membership[]
+  rolePermissions     RolePermission[]
+  rolePermissionGrants RolePermissionGrant[]
+
+  @@unique([tenantId, systemKey])
+  @@unique([tenantId, name])
+  @@index([tenantId])
+  @@index([tenantId, systemKey])
+  @@schema("identity")
+}
+
+model Permission {
+  id          String   @id @default(cuid())
+  key         String   @unique // e.g., "tenant.manage", "user.invite", "invoice.write"
+  description String?
+  createdAt   DateTime @default(now()) @db.Timestamptz(6)
+
+  // Relations
+  rolePermissions RolePermission[]
+
+  @@index([key])
+  @@schema("identity")
+}
+
+enum PermissionEffect {
+  ALLOW
+  DENY
+  @@schema("identity")
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+  createdAt    DateTime @default(now()) @db.Timestamptz(6)
+
+  // Relations
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@unique([roleId, permissionId])
+  @@index([roleId])
+  @@index([permissionId])
+  @@schema("identity")
+}
+
+model RolePermissionGrant {
+  id            String           @id @default(cuid())
+  tenantId      String?
+  roleId        String
+  permissionKey String
+  effect        PermissionEffect @default(ALLOW)
+  createdAt     DateTime         @default(now()) @db.Timestamptz(6)
+  createdBy     String?
+
+  // Relations
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  role   Role   @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  createdByUser User? @relation(fields: [createdBy], references: [id], onDelete: SetNull)
+
+  @@unique([tenantId, roleId, permissionKey])
+  @@index([tenantId, roleId])
+  @@index([permissionKey])
+  @@schema("identity")
+}
+
+// === SESSIONS / TOKENS ===
+
+model RefreshToken {
+  id         String   @id @default(cuid())
+  userId     String
+  tenantId   String?
+  tokenHash  String
+  revokedAt  DateTime?
+  expiresAt  DateTime @db.Timestamptz(6)
+  createdAt  DateTime @default(now()) @db.Timestamptz(6)
+
+  // Relations
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([tenantId])
+  @@index([userId, expiresAt])
+  @@index([tokenHash])
+  @@schema("identity")
+}
+
+model PasswordResetToken {
+  id        String   @id @default(cuid())
+  userId    String
+  tokenHash String
+  expiresAt DateTime @db.Timestamptz(6)
+  usedAt    DateTime?
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+
+  // Relations
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([tokenHash])
+  @@schema("identity")
+}
+
+// === PORTAL OTP ===
+
+model PortalOtpCode {
+  id              String    @id @default(cuid())
+  tenantId        String
+  workspaceId     String
+  emailNormalized String
+  codeHash        String
+  expiresAt       DateTime  @db.Timestamptz(6)
+  consumedAt      DateTime? @db.Timestamptz(6)
+  attemptCount    Int       @default(0)
+  maxAttempts     Int       @default(5)
+  lastSentAt      DateTime  @default(now()) @db.Timestamptz(6)
+  createdAt       DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(6)
+
+  @@index([tenantId, workspaceId, emailNormalized])
+  @@index([tenantId, workspaceId, emailNormalized, expiresAt])
+  @@index([expiresAt])
+  @@schema("identity")
+}
+
+model PortalSession {
+  id               String    @id @default(cuid())
+  tenantId         String
+  workspaceId      String
+  userId           String
+  refreshTokenHash String
+  expiresAt        DateTime  @db.Timestamptz(6)
+  revokedAt        DateTime? @db.Timestamptz(6)
+  lastUsedAt       DateTime? @db.Timestamptz(6)
+  userAgent        String?
+  ip               String?
+  createdAt        DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime  @updatedAt @db.Timestamptz(6)
+
+  @@index([tenantId, workspaceId, userId])
+  @@index([refreshTokenHash])
+  @@index([expiresAt])
+  @@schema("identity")
+}
+
+// === API KEYS ===
+
+model ApiKey {
+  id         String   @id @default(cuid())
+  tenantId   String
+  name       String
+  keyHash    String
+  lastUsedAt DateTime? @db.Timestamptz(6)
+  createdAt  DateTime @default(now()) @db.Timestamptz(6)
+
+  // Relations
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, name])
+  @@index([tenantId])
+  @@index([keyHash])
+  @@schema("identity")
+}
