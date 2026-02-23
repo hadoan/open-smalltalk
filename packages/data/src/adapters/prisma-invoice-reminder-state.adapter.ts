@@ -1,5 +1,4 @@
 import { Injectable } from "@nestjs/common";
-import { Prisma, type PrismaClient } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import {
   type InvoiceReminderStatePort,
@@ -48,8 +47,7 @@ export class PrismaInvoiceReminderStateAdapter implements InvoiceReminderStatePo
     const lockExpiresAt = new Date(now.getTime() - options.lockTtlMs);
     const rows = await this.prisma.$transaction(async (tx) => {
       // Note: We assume the Table and Schema names match what was in API (billing.InvoiceReminderState)
-      const claimed = (await (tx as any).$queryRaw(
-        Prisma.sql`
+      const claimed = (await (tx as any).$queryRaw`
           WITH due AS (
             SELECT r."id"
             FROM "billing"."InvoiceReminderState" r
@@ -79,8 +77,7 @@ export class PrismaInvoiceReminderStateAdapter implements InvoiceReminderStatePo
             r."lastReminderAt",
             r."lockedAt",
             r."lockedBy"
-        `
-      )) as InvoiceReminderStateRecord[];
+        `) as InvoiceReminderStateRecord[];
       return claimed.map((row: any) => this.toRecord(row));
     });
 

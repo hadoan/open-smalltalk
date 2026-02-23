@@ -1,8 +1,14 @@
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "@corely/data";
-import { Prisma } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
 import { AgentRunRepositoryPort } from "../../application/ports/agent-run-repository.port";
 import { AgentRun } from "../../domain/entities/agent-run.entity";
+
+const isUniqueConstraintError = (error: unknown): error is Prisma.PrismaClientKnownRequestError =>
+  error instanceof Error &&
+  error.constructor.name === "PrismaClientKnownRequestError" &&
+  "code" in error &&
+  error.code === "P2002";
 
 @Injectable()
 export class PrismaAgentRunRepository implements AgentRunRepositoryPort {
@@ -46,7 +52,7 @@ export class PrismaAgentRunRepository implements AgentRunRepositoryPort {
         created.updatedAt
       );
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      if (isUniqueConstraintError(error)) {
         const existing = await this.prisma.agentRun.findFirst({
           where: { id: run.id, tenantId: run.tenantId },
         });

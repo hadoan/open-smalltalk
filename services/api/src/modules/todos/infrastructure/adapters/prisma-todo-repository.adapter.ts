@@ -1,6 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "@corely/data";
-import { TodoRepositoryPort } from "../../application/ports/todo-repository.port";
+import type { TodoRepositoryPort } from "../../application/ports/todo-repository.port";
 import { Todo, TodoStatus, TodoPriority } from "../../domain/todo.entity";
 import { TodoListQuery } from "@corely/contracts";
 

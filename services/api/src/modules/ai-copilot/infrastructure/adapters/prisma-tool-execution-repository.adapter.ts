@@ -1,8 +1,14 @@
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "@corely/data";
-import { Prisma } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
 import { ToolExecutionRepositoryPort } from "../../application/ports/tool-execution-repository.port";
 import { ToolExecution } from "../../domain/entities/tool-execution.entity";
+
+const isUniqueConstraintError = (error: unknown): error is Prisma.PrismaClientKnownRequestError =>
+  error instanceof Error &&
+  error.constructor.name === "PrismaClientKnownRequestError" &&
+  "code" in error &&
+  error.code === "P2002";
 
 @Injectable()
 export class PrismaToolExecutionRepository implements ToolExecutionRepositoryPort {
@@ -47,7 +53,7 @@ export class PrismaToolExecutionRepository implements ToolExecutionRepositoryPor
         created.traceId || undefined
       );
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      if (isUniqueConstraintError(error)) {
         const existing = await this.prisma.toolExecution.findUnique({
           where: { id: execution.id },
         });

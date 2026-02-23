@@ -1,11 +1,17 @@
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "@corely/data";
-import { Prisma } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
 import {
   type ChatStorePort,
   type CopilotChatMetadata,
 } from "../../application/ports/chat-store.port";
 import { type CopilotUIMessage } from "../../domain/types/ui-message";
+
+const isUniqueConstraintError = (error: unknown): error is Prisma.PrismaClientKnownRequestError =>
+  error instanceof Error &&
+  error.constructor.name === "PrismaClientKnownRequestError" &&
+  "code" in error &&
+  error.code === "P2002";
 
 const serializeMessage = (message: CopilotUIMessage) =>
   JSON.stringify({
@@ -138,7 +144,7 @@ export class PrismaChatStoreAdapter implements ChatStorePort {
           },
         });
       } catch (error) {
-        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+        if (isUniqueConstraintError(error)) {
           // Run was created concurrently; fall through to metadata update.
         } else {
           throw error;
@@ -189,7 +195,7 @@ export class PrismaChatStoreAdapter implements ChatStorePort {
           });
           continue;
         } catch (error) {
-          if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+          if (isUniqueConstraintError(error)) {
             const concurrent = await this.prisma.message.findUnique({
               where: { id: message.id },
               select: { tenantId: true },
